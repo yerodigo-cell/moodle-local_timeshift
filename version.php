@@ -29,4 +29,4 @@ $plugin->version   = 2026112800;
 $plugin->requires  = 2022112800;
 $plugin->maturity  = MATURITY_STABLE;
 $plugin->release   = '1.1.3';
-$plugin->supported = [401, 405];
+$plugin->supported = [401, 503];
