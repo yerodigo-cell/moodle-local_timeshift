@@ -31,6 +31,7 @@ $courseid = required_param('courseid', PARAM_INT);
 
 require_login($courseid);
 $context = context_course::instance($courseid);
+require_capability('local/timeshift:manage', $context);
 require_capability('moodle/course:manageactivities', $context);
 
 $course = $DB->get_record('course', ['id' => $courseid], '*', MUST_EXIST);
@@ -38,17 +39,11 @@ $course = $DB->get_record('course', ['id' => $courseid], '*', MUST_EXIST);
 $PAGE->set_url(new moodle_url('/local/timeshift/index.php', ['courseid' => $courseid]));
 $PAGE->set_context($context);
 $PAGE->set_title(get_string('pagetitle', 'local_timeshift'));
-$PAGE->set_heading($course->fullname);
+$PAGE->set_heading(format_string($course->fullname, true, ['context' => $context]));
 
 $activities = \local_timeshift\manager::get_course_activities($courseid);
 
-// Preload availability JS to prevent infinite loading in Moodle 4.1 ModalForms due to YUI restrictions.
 $modinfo = get_fast_modinfo($course);
-$cms = $modinfo->get_cms();
-$firstcm = reset($cms);
-if ($firstcm) {
-    \core_availability\frontend::include_all_javascript($course, $firstcm);
-}
 
 echo $OUTPUT->header();
 
@@ -101,9 +96,23 @@ foreach ($allsectionsraw as $secnum => $sectioninfo) {
 
 $sectionsdata = [];
 $quizsupportsduedate = \local_timeshift\manager::quiz_supports_duedate();
+$canviewhiddensections = has_capability('moodle/course:viewhiddensections', $context);
+$usertz = \core_date::get_user_timezone_object();
+$formatlocaldate = static function ($timestamp) use ($usertz): string {
+    if (empty($timestamp)) {
+        return '';
+    }
+    return (new \DateTimeImmutable('@' . (int)$timestamp))->setTimezone($usertz)->format('Y-m-d\TH:i');
+};
 
 foreach ($orderedsecnums as $secnum) {
     $sectioninfo = $allsectionsraw[$secnum];
+    if (!$sectioninfo->visible && !$canviewhiddensections) {
+        continue;
+    }
+    if (!\local_timeshift\manager::can_access_delegated_section($sectioninfo, $modinfo)) {
+        continue;
+    }
     $sectionacts = isset($activitiesbysection[$secnum]) ? $activitiesbysection[$secnum] : [];
 
     $issubsection = !empty($sectioninfo->component);
@@ -112,24 +121,26 @@ foreach ($orderedsecnums as $secnum) {
     if ($issubsection) {
         $rowbg = '#ffffff';
         $paddingleft = '30px';
-        $prefix = '<i class="fa fa-level-up fa-rotate-90 text-muted" style="margin-right: 8px; font-size: 14px;"></i>';
         $borderleft = 'border-left: 4px solid #ced4da;';
     } else {
         $rowbg = '#f8f9fa';
         $paddingleft = '20px';
-        $prefix = '';
         $borderleft = '';
     }
 
     $formattedacts = [];
     foreach ($sectionacts as $act) {
-        // Format dates for input type datetime-local (YYYY-MM-DDThh:mm).
-        $allowfrom = !empty($act->allowfromdate) ? date('Y-m-d\TH:i', $act->allowfromdate) : '';
-        $due = !empty($act->duedate) ? date('Y-m-d\TH:i', $act->duedate) : '';
-        $cutoff = !empty($act->cutoffdate) ? date('Y-m-d\TH:i', $act->cutoffdate) : '';
+        // Format dates for input type datetime-local (YYYY-MM-DDThh:mm) in the user's Moodle timezone.
+        $allowfrom = $formatlocaldate($act->allowfromdate);
+        $due = $formatlocaldate($act->duedate);
+        $cutoff = $formatlocaldate($act->cutoffdate);
 
-        $iconhtml = '';
-        if (!empty($act->iconurl)) {
+        $hasicon = false;
+        $ishvp = ($act->modname === 'hvp');
+        $safeiconurl = '';
+        $iconbg = '#6c757d';
+        $iconbglight = '#6c757d26';
+        if (!empty($act->iconurl) && preg_match('/^https?:\/\/[^\s"\'()\\\\<>]+$/i', $act->iconurl)) {
             // Determine icon color based on Moodle 4 module categories.
             $modpurposes = [
                 // Assessment.
@@ -160,16 +171,9 @@ foreach ($orderedsecnums as $secnum) {
             ];
             $purpose = isset($modpurposes[$act->modname]) ? $modpurposes[$act->modname] : 'default';
             $iconbg = $purposecolors[$purpose];
-
-            if ($act->modname === 'hvp') {
-                // HVP plugin comes with its own colored square icon, so we don't wrap it or invert it.
-                $iconhtml = '<img src="' . $act->iconurl . '" alt="' . $act->modname . ' icon" style="width: 32px; height: 32px; border-radius: 6px;">';
-            } else {
-                $iconbglight = $iconbg . '26'; // 15% opacity hex alpha
-                $iconhtml = '<div style="background-color: ' . $iconbglight . '; width: 32px; height: 32px; border-radius: 6px; display: flex; align-items: center; justify-content: center; flex-shrink: 0;">';
-                $iconhtml .= '<div style="background-color: ' . $iconbg . '; width: 20px; height: 20px; -webkit-mask-image: url(' . $act->iconurl . '); -webkit-mask-size: contain; -webkit-mask-repeat: no-repeat; mask-image: url(' . $act->iconurl . '); mask-size: contain; mask-repeat: no-repeat;"></div>';
-                $iconhtml .= '</div>';
-            }
+            $iconbglight = $iconbg . '26'; // 15% opacity hex alpha.
+            $safeiconurl = $act->iconurl;
+            $hasicon = true;
         }
 
         $displayname = isset($act->modfullname) ? $act->modfullname : ucfirst($act->modname);
@@ -198,9 +202,13 @@ foreach ($orderedsecnums as $secnum) {
             'cmid' => $act->cmid,
             'instance' => $act->instance,
             'modname' => $act->modname,
-            'iconhtml' => $iconhtml,
+            'hasicon' => $hasicon,
+            'ishvp' => $ishvp,
+            'iconurl' => $safeiconurl,
+            'iconbg' => $iconbg,
+            'iconbglight' => $iconbglight,
             'displayname' => $displayname,
-            'name' => s($act->name),
+            'name' => $act->name,
             'hasdates' => $hasdates,
             'allowdisabled' => $allowdisabled,
             'cutoffdisabled' => $cutoffdisabled,
@@ -215,10 +223,10 @@ foreach ($orderedsecnums as $secnum) {
 
     $sectionsdata[] = [
         'secnum' => $secnum,
-        'secname' => s($secname),
+        'secname' => $secname,
+        'issubsection' => $issubsection,
         'rowbg' => $rowbg,
         'paddingleft' => $paddingleft,
-        'prefix' => $prefix,
         'borderleft' => $borderleft,
         'activities' => $formattedacts,
     ];

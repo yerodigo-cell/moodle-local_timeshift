@@ -20,7 +20,33 @@
  * @license     http://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
 
-define(['jquery', 'core/config', 'core/notification', 'core/str', 'core/ajax'], function($, config, Notification, str, Ajax) {
+define(['jquery', 'core/config', 'core/notification', 'core/str', 'core/ajax', 'core/sortable_list'],
+    function($, config, Notification, str, Ajax, SortableList) {
+
+    /**
+     * Escapes HTML special characters to prevent DOM XSS in HTML modal sinks.
+     *
+     * @param {String} value Raw text value
+     * @returns {String} HTML-escaped string
+     */
+    function escapeHtml(value) {
+        return String(value || '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#039;');
+    }
+
+    /**
+     * Zero-pads a number to two digits.
+     *
+     * @param {Number} num Integer to pad
+     * @returns {String} Two-digit string
+     */
+    function pad2(num) {
+        return num < 10 ? '0' + num : String(num);
+    }
 
     var init = function(courseid) {
         var strSingular = '';
@@ -37,7 +63,7 @@ define(['jquery', 'core/config', 'core/notification', 'core/str', 'core/ajax'], 
         var hasUnsavedChanges = false;
         var pendingReorders = [];
 
-        // Fetch strings for the UI
+        // Fetch strings for the UI.
         str.get_strings([
             {key: 'activitiesselected_singular', component: 'local_timeshift'},
             {key: 'activitiesselected_plural', component: 'local_timeshift'},
@@ -64,8 +90,7 @@ define(['jquery', 'core/config', 'core/notification', 'core/str', 'core/ajax'], 
             strCoreYes = strings[10];
         });
 
-        // Use a standard beforeunload listener to warn users if they try to close the tab or use the back button.
-        // We manage this manually so we can easily unbind it during intentional reloads/saves.
+        // Warn users if they try to close the tab or use the back button with unsaved edits.
         $(window).on('beforeunload', function(e) {
             if (hasUnsavedChanges) {
                 e.preventDefault();
@@ -75,40 +100,55 @@ define(['jquery', 'core/config', 'core/notification', 'core/str', 'core/ajax'], 
             return undefined;
         });
 
-        // Robust manual fallback for link clicks. If Moodle's ChangeChecker misses a link click
-        // (e.g. because of custom theme navigation or Bootstrap tabs), this capture-phase listener
-        // ensures we intercept the navigation and show the Moodle modal instead of the browser popup.
+        // Intercept real HTTP(S) navigation links when unsaved changes exist.
         document.addEventListener('click', function(e) {
-            if (hasUnsavedChanges) {
-                var link = e.target.closest('a');
-                if (link) {
-                    var hrefAttr = link.getAttribute('href');
-                    var targetAttr = link.getAttribute('target');
-                    // eslint-disable-next-line no-script-url
-                    if (hrefAttr && !hrefAttr.startsWith('#') && hrefAttr.indexOf('javascript:') !== 0 && targetAttr !== '_blank') {
-                        // It's a real navigation link. Intercept it.
-                        e.preventDefault();
-                        e.stopPropagation();
-
-                    // Show Moodle's standard save/cancel dialog using the exact core strings
-                    Notification.saveCancel(
-                        strCoreConfirm,
-                        strCoreChangesMade,
-                        strCoreYes,
-                        function() {
-                            // User clicked Yes/Abandonar. Let them leave.
-                            hasUnsavedChanges = false;
-                            clearDirtyState(); // Clear form pristine state so it doesn't block navigation
-                            window.location.href = link.href;
-                        },
-                        function() {
-                            // Cancelled, do nothing.
-                        }
-                    );
-                }
+            if (!hasUnsavedChanges) {
+                return;
             }
-        }
-        }, true); // Use capture phase to run before any other listener can stop propagation
+            var link = e.target.closest('a');
+            if (!link) {
+                return;
+            }
+            var hrefAttr = link.getAttribute('href');
+            var targetAttr = link.getAttribute('target');
+            var trimmedHref = hrefAttr ? hrefAttr.trim() : '';
+            if (
+                !trimmedHref ||
+                trimmedHref.startsWith('#') ||
+                targetAttr === '_blank' ||
+                link.hasAttribute('data-toggle') ||
+                link.hasAttribute('data-bs-toggle')
+            ) {
+                return;
+            }
+
+            var parsedUrl = null;
+            try {
+                parsedUrl = new URL(link.href, window.location.origin);
+            } catch (urlErr) {
+                return;
+            }
+            if (!parsedUrl || (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:')) {
+                return;
+            }
+
+            e.preventDefault();
+            e.stopPropagation();
+
+            Notification.saveCancel(
+                strCoreConfirm,
+                strCoreChangesMade,
+                strCoreYes,
+                function() {
+                    hasUnsavedChanges = false;
+                    clearDirtyState();
+                    window.location.href = parsedUrl.href;
+                },
+                function() {
+                    // Cancelled, do nothing.
+                }
+            );
+        }, true);
 
         /**
          * Clears the dirty state flags and unbinds beforeunload.
@@ -128,30 +168,34 @@ define(['jquery', 'core/config', 'core/notification', 'core/str', 'core/ajax'], 
         }
 
         /**
-         * Mark field as modified
+         * Updates modified state for a field by comparing against its initial defaultValue.
          *
-         * @param {HTMLElement} field
+         * @param {HTMLElement} field Input element
          */
-        function markFieldAsModified(field) {
+        function syncFieldModifiedState(field) {
             if (!field) {
                 return;
             }
-            var td = $(field).closest('td');
+            var $field = $(field);
+            var td = $field.closest('td');
+            var isChanged = $field.val() !== $field.prop('defaultValue');
             if (td.length) {
-                td.addClass('td-modified');
+                td.toggleClass('td-modified', isChanged);
             }
-            hasUnsavedChanges = true;
-            $('#floating-save-container').show();
+            hasUnsavedChanges = ($('#timeshift-table .td-modified').length > 0 || pendingReorders.length > 0);
+            if (hasUnsavedChanges) {
+                $('#floating-save-container').show();
+            }
         }
 
-        // Attach listener to all editable fields
+        // Attach listener to all editable fields.
         $('.field-name, .field-status, .field-allowfrom, .field-duedate, .field-cutoffdate').on('change input', function() {
-            markFieldAsModified(this);
+            syncFieldModifiedState(this);
             validateRowDates($(this).closest('tr'));
         });
 
         /**
-         * Validates dates within a row and highlights conflicts
+         * Validates dates within a row and highlights chronological conflicts.
          *
          * @param {jQuery} row The table row element
          */
@@ -164,7 +208,6 @@ define(['jquery', 'core/config', 'core/notification', 'core/str', 'core/ajax'], 
             var dueDate = dueInput.length && dueInput.val() ? new Date(dueInput.val()).getTime() : null;
             var cutoffDate = cutoffInput.length && cutoffInput.val() ? new Date(cutoffInput.val()).getTime() : null;
 
-            // Reset invalid state
             allowInput.removeClass('is-invalid').removeAttr('title');
             dueInput.removeClass('is-invalid').removeAttr('title');
             cutoffInput.removeClass('is-invalid').removeAttr('title');
@@ -184,7 +227,6 @@ define(['jquery', 'core/config', 'core/notification', 'core/str', 'core/ajax'], 
                 cutoffInput.addClass('is-invalid').attr('title', 'Cutoff date cannot be before open date');
             }
 
-            // Disable save button if there are errors anywhere in the table
             if ($('#timeshift-table .is-invalid').length > 0) {
                 $('.btn-action-save').prop('disabled', true);
             } else {
@@ -192,15 +234,13 @@ define(['jquery', 'core/config', 'core/notification', 'core/str', 'core/ajax'], 
             }
         }
 
-        // Run validation on all rows at startup to catch any dates that were already saved with conflicts
+        // Run validation on all rows at startup to catch any pre-existing conflicts.
         $('#timeshift-table tbody tr.timeshift-activity-row').each(function() {
             validateRowDates($(this));
         });
 
-        // Filtering logic
-
         /**
-         * Apply filters
+         * Apply search and type filters.
          */
         function applyFilters() {
             var nameQuery = $('#filter-name').val() ? $('#filter-name').val().toLowerCase() : '';
@@ -247,10 +287,8 @@ define(['jquery', 'core/config', 'core/notification', 'core/str', 'core/ajax'], 
             applyFilters();
         });
 
-        // Checkbox and Bulk Actions Toolbar Logic
-
         /**
-         * Update selection state
+         * Update bulk selection toolbar state.
          */
         function updateSelectionState() {
             var selectedCount = 0;
@@ -266,10 +304,8 @@ define(['jquery', 'core/config', 'core/notification', 'core/str', 'core/ajax'], 
                         selectedCount++;
                         visibleSelectedCount++;
                     }
-                } else {
-                    if (cb.prop('checked')) {
-                        selectedCount++;
-                    }
+                } else if (cb.prop('checked')) {
+                    selectedCount++;
                 }
             });
 
@@ -307,7 +343,7 @@ define(['jquery', 'core/config', 'core/notification', 'core/str', 'core/ajax'], 
             updateSelectionState();
         });
 
-        // Discard Changes Handler
+        // Discard Changes Handler.
         $('.btn-action-discard').on('click', function() {
             Notification.confirm(
                 strConfirmDiscard,
@@ -321,38 +357,11 @@ define(['jquery', 'core/config', 'core/notification', 'core/str', 'core/ajax'], 
             );
         });
 
-        // Save Changes Handler
+        // Save Changes Handler: sends only modified fields of modified rows.
         $('.btn-action-save').on('click', function() {
             var btnSaveNodes = $('.btn-action-save');
             btnSaveNodes.prop('disabled', true);
             var originalText = btnSaveNodes.first().text();
-
-            btnSaveNodes.text(strSaving);
-
-            var updates = [];
-
-            $('#timeshift-table tbody tr.timeshift-activity-row').each(function() {
-                var row = $(this);
-                var cmid = row.data('cmid');
-
-                var newname = row.find('.field-name').val() || '';
-
-                var allowfromInput = row.find('.field-allowfrom').val();
-                var duedateInput = row.find('.field-duedate').val();
-                var cutoffdateInput = row.find('.field-cutoffdate').val();
-
-                var allowfrom = allowfromInput ? Math.floor(new Date(allowfromInput).getTime() / 1000) : 0;
-                var duedate = duedateInput ? Math.floor(new Date(duedateInput).getTime() / 1000) : 0;
-                var cutoffdate = cutoffdateInput ? Math.floor(new Date(cutoffdateInput).getTime() / 1000) : 0;
-
-                updates.push({
-                    cmid: cmid,
-                    newname: newname,
-                    allowfromdate: allowfrom,
-                    duedate: duedate,
-                    cutoffdate: cutoffdate
-                });
-            });
 
             if ($('#timeshift-table .is-invalid').length > 0) {
                 btnSaveNodes.prop('disabled', true).text(originalText);
@@ -362,6 +371,53 @@ define(['jquery', 'core/config', 'core/notification', 'core/str', 'core/ajax'], 
                 return;
             }
 
+            var updates = [];
+
+            $('#timeshift-table tbody tr.timeshift-activity-row').each(function() {
+                var row = $(this);
+                var cmid = parseInt(row.attr('data-cmid'), 10);
+                if (!cmid || isNaN(cmid)) {
+                    return;
+                }
+
+                var nameField = row.find('.field-name');
+                var allowField = row.find('.field-allowfrom');
+                var dueField = row.find('.field-duedate');
+                var cutoffField = row.find('.field-cutoffdate');
+
+                var rowUpdate = {cmid: cmid};
+                var rowChanged = false;
+
+                if (nameField.length && nameField.val() !== nameField.prop('defaultValue')) {
+                    rowUpdate.newname = nameField.val() || '';
+                    rowChanged = true;
+                }
+                if (allowField.length && !allowField.prop('disabled') && allowField.val() !== allowField.prop('defaultValue')) {
+                    rowUpdate.allowfromlocal = allowField.val() || '';
+                    rowChanged = true;
+                }
+                if (dueField.length && !dueField.prop('disabled') && dueField.val() !== dueField.prop('defaultValue')) {
+                    rowUpdate.duelocal = dueField.val() || '';
+                    rowChanged = true;
+                }
+                if (cutoffField.length && !cutoffField.prop('disabled') && cutoffField.val() !== cutoffField.prop('defaultValue')) {
+                    rowUpdate.cutofflocal = cutoffField.val() || '';
+                    rowChanged = true;
+                }
+
+                if (rowChanged) {
+                    updates.push(rowUpdate);
+                }
+            });
+
+            if (updates.length === 0 && pendingReorders.length === 0) {
+                btnSaveNodes.prop('disabled', false).text(originalText);
+                reloadWithoutPrompt();
+                return;
+            }
+
+            btnSaveNodes.text(strSaving);
+
             var promises;
             try {
                 promises = Ajax.call([{
@@ -369,7 +425,7 @@ define(['jquery', 'core/config', 'core/notification', 'core/str', 'core/ajax'], 
                     args: {
                         courseid: courseid,
                         updates: updates,
-                        reorders: JSON.stringify(pendingReorders)
+                        reorders: pendingReorders
                     }
                 }]);
             } catch (err) {
@@ -382,10 +438,10 @@ define(['jquery', 'core/config', 'core/notification', 'core/str', 'core/ajax'], 
                     hasUnsavedChanges = false;
                     reloadWithoutPrompt();
                 } else {
-                    var msg = (response && response.message) ? response.message : strErrorUpdate;
+                    var msg = (response && response.message) ? escapeHtml(response.message) : escapeHtml(strErrorUpdate);
                     btnSaveNodes.prop('disabled', false).text(originalText);
                     if (Notification && Notification.alert) {
-                        Notification.alert(strErrorUpdate, msg, strCancel);
+                        Notification.alert(escapeHtml(strErrorUpdate), msg, strCancel);
                     }
                 }
             }).fail(function(ex) {
@@ -394,13 +450,13 @@ define(['jquery', 'core/config', 'core/notification', 'core/str', 'core/ajax'], 
                     try {
                         Notification.exception(ex);
                     } catch (e) {
-                        // Ignore
+                        // Ignore secondary notification errors.
                     }
                 }
             });
         });
 
-        // Find & Replace Handler
+        // Find & Replace Handler.
         $('#btn-apply-findreplace').on('click', function() {
             var findText = $('#fr-find-input').val();
             var replaceText = $('#fr-replace-input').val();
@@ -411,7 +467,6 @@ define(['jquery', 'core/config', 'core/notification', 'core/str', 'core/ajax'], 
             }
 
             var regex = new RegExp(findText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g');
-            var madeChanges = false;
 
             $('#timeshift-table tbody tr.timeshift-activity-row').each(function() {
                 var row = $(this);
@@ -420,24 +475,21 @@ define(['jquery', 'core/config', 'core/notification', 'core/str', 'core/ajax'], 
                     var nameInput = row.find('.field-name');
                     if (nameInput.length) {
                         var oldVal = nameInput.val();
-                        var newVal = oldVal.replace(regex, replaceText);
-                        nameInput.val(newVal);
+                        var newVal = oldVal.replace(regex, function() {
+                            return replaceText;
+                        });
                         if (oldVal !== newVal) {
-                            markFieldAsModified(nameInput[0]);
-                            madeChanges = true;
+                            nameInput.val(newVal);
+                            syncFieldModifiedState(nameInput[0]);
                         }
                     }
                 }
             });
 
-            if (madeChanges) {
-                hasUnsavedChanges = true;
-            }
-
             closeModal('#findReplaceModal');
         });
 
-        // Bulk Shift Dates Handler (from previous editor.js)
+        // Bulk Shift Dates Handler.
         $('#btn-apply-shift').on('click', function() {
             var days = parseInt($('#shift-days-input').val(), 10);
             if (isNaN(days) || days === 0) {
@@ -445,16 +497,12 @@ define(['jquery', 'core/config', 'core/notification', 'core/str', 'core/ajax'], 
                 return;
             }
 
-            var msShift = days * 24 * 60 * 60 * 1000;
-            var madeChanges = false;
-
             $('#timeshift-table tbody tr.timeshift-activity-row').each(function() {
                 var row = $(this);
                 var cb = row.find('.row-checkbox');
 
-                // If it's a bulk action, typically it applies to selected rows
                 if (cb.length && !cb.prop('checked')) {
-                    return; // Skip if not checked
+                    return;
                 }
 
                 var allowField = row.find('.field-allowfrom');
@@ -463,40 +511,35 @@ define(['jquery', 'core/config', 'core/notification', 'core/str', 'core/ajax'], 
 
                 if (!allowField.prop('disabled') && allowField.val()) {
                     var d1 = new Date(allowField.val());
-                    d1.setTime(d1.getTime() + msShift);
+                    d1.setDate(d1.getDate() + days);
                     allowField.val(formatDateForInput(d1));
-                    markFieldAsModified(allowField[0]);
-                    madeChanges = true;
+                    syncFieldModifiedState(allowField[0]);
                 }
 
                 if (!dueField.prop('disabled') && dueField.val()) {
                     var d2 = new Date(dueField.val());
-                    d2.setTime(d2.getTime() + msShift);
+                    d2.setDate(d2.getDate() + days);
                     dueField.val(formatDateForInput(d2));
-                    markFieldAsModified(dueField[0]);
-                    madeChanges = true;
+                    syncFieldModifiedState(dueField[0]);
                 }
 
                 if (cutoffField.length && !cutoffField.prop('disabled') && cutoffField.val()) {
                     var d3 = new Date(cutoffField.val());
-                    d3.setTime(d3.getTime() + msShift);
+                    d3.setDate(d3.getDate() + days);
                     cutoffField.val(formatDateForInput(d3));
-                    markFieldAsModified(cutoffField[0]);
-                    madeChanges = true;
+                    syncFieldModifiedState(cutoffField[0]);
                 }
-            });
 
-            if (madeChanges) {
-                hasUnsavedChanges = true;
-            }
+                validateRowDates(row);
+            });
 
             closeModal('#shiftDatesModal');
         });
 
         /**
-         * Close modal by selector
+         * Close modal by selector.
          *
-         * @param {String} selector
+         * @param {String} selector Modal CSS selector
          */
         function closeModal(selector) {
             var modalSelector = selector || '.modal';
@@ -509,106 +552,150 @@ define(['jquery', 'core/config', 'core/notification', 'core/str', 'core/ajax'], 
         }
 
         /**
-         * Format date for input
+         * Formats a Date object as YYYY-MM-DDTHH:mm preserving wall-clock time across DST changes.
          *
-         * @param {Date} dateObj
-         * @returns {String}
+         * @param {Date} dateObj Date instance
+         * @returns {String} Local ISO datetime string
          */
         function formatDateForInput(dateObj) {
-            var tzoffset = (new Date()).getTimezoneOffset() * 60000; // Offset in milliseconds
-            var localISOTime = (new Date(dateObj - tzoffset)).toISOString().slice(0, 16);
-            return localISOTime;
+            return dateObj.getFullYear() + '-' +
+                pad2(dateObj.getMonth() + 1) + '-' +
+                pad2(dateObj.getDate()) + 'T' +
+                pad2(dateObj.getHours()) + ':' +
+                pad2(dateObj.getMinutes());
         }
 
-        // Drag and Drop Logic using SortableJS
+        /**
+         * Checks whether any table filter is currently active.
+         *
+         * @returns {Boolean} True if filtered
+         */
+        function hasActiveFilter() {
+            var fName = document.getElementById('filter-name');
+            var fType = document.getElementById('filter-type');
+            return Boolean((fName && fName.value !== '') || (fType && fType.value !== ''));
+        }
+
+        // Drag and Drop Logic using Moodle's core/sortable_list.
         var tableBody = document.querySelector('#timeshift-table tbody');
         if (tableBody) {
-            require(['https://cdn.jsdelivr.net/npm/sortablejs@latest/Sortable.min.js'], function(Sortable) {
-                if (!Sortable && window.Sortable) {
-                    Sortable = window.Sortable;
-                }
-                if (!Sortable) {
+            var blockDragIfFiltered = function(e) {
+                var handle = e.target && e.target.closest ? e.target.closest('.drag-handle') : null;
+                if (!handle) {
                     return;
                 }
-                Sortable.create(tableBody, {
-                    handle: '.drag-handle',
-                filter: '.timeshift-section-header',
-                animation: 150,
-                onMove: function(evt) {
-                    var firstRow = tableBody.firstElementChild;
-                    if (evt.related === firstRow && !evt.willInsertAfter) {
-                        return false;
+                if (hasActiveFilter()) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (Notification && Notification.alert) {
+                        Notification.alert(
+                            'Notice',
+                            'Drag and drop reordering is disabled while filters are active. Please clear filters first.',
+                            'OK'
+                        );
                     }
-                    return true;
-                },
-                onStart: function(evt) {
-                    var fName = document.getElementById('filter-name');
-                    if (fName && fName.value !== '') {
-                        if (Notification && Notification.alert) {
-                            Notification.alert('Notice',
-                                'Drag and drop reordering is disabled while filters are active. Please clear filters first.',
-                                'OK');
-                        }
-                        evt.preventDefault();
-                    }
-                },
-                onEnd: function(evt) {
-                    if (evt.oldIndex === evt.newIndex) {
-                        return;
-                    }
-                    var item = evt.item;
-                    if (!item.classList.contains('timeshift-activity-row')) {
-                        return;
-                    }
-
-                    var prevRow = item.previousElementSibling;
-                    var nextRow = item.nextElementSibling;
-
-                    var targetcmid = 0;
-                    var beforecmid = 0;
-                    var targetsectionnum = -1;
-
-                    if (nextRow && nextRow.classList.contains('timeshift-activity-row')) {
-                        beforecmid = parseInt(nextRow.dataset.cmid, 10) || 0;
-                    } else if (prevRow && prevRow.classList.contains('timeshift-activity-row')) {
-                        targetcmid = parseInt(prevRow.dataset.cmid, 10) || 0;
-                    } else {
-                        if (prevRow && prevRow.classList.contains('timeshift-section-header')) {
-                            var parsedSecNum = parseInt(prevRow.dataset.sectionnum, 10);
-                            targetsectionnum = isNaN(parsedSecNum) ? -1 : parsedSecNum;
-                        }
-                    }
-
-                    var cmid = parseInt(item.dataset.cmid, 10);
-                    if (!cmid || isNaN(cmid)) {
-                        return;
-                    }
-
-                    pendingReorders.push({
-                        cmid: cmid,
-                        beforecmid: beforecmid,
-                        targetcmid: targetcmid,
-                        targetsectionnum: targetsectionnum
-                    });
-
-                    hasUnsavedChanges = true;
-                    var floatingBtn = document.getElementById('floating-save-container');
-                    if (floatingBtn) {
-                        floatingBtn.style.display = 'block';
-                    }
-
-                    var dragCell = item.querySelector('.drag-handle-cell');
-                    if (dragCell) {
-                        dragCell.classList.add('td-modified');
-                    }
-
-                    item.style.transition = 'background-color 0.5s';
-                    item.style.backgroundColor = '#e8f5e9';
-                    setTimeout(function() {
-                        item.style.backgroundColor = '';
-                    }, 1000);
                 }
+            };
+            tableBody.addEventListener('mousedown', blockDragIfFiltered, true);
+            tableBody.addEventListener('touchstart', blockDragIfFiltered, true);
+
+            var $tableBody = $(tableBody);
+            var sortableList = new SortableList($tableBody, {
+                moveHandlerSelector: '.drag-handle',
+                isHorizontal: false
             });
+            sortableList.getElementName = function(element) {
+                var nameInput = element.find('.field-name');
+                var label = nameInput.length ? (nameInput.val() || '') : element.text().trim();
+                return $.Deferred().resolve(escapeHtml(label));
+            };
+
+            $tableBody.on(SortableList.EVENTS.DROP, function(evt, info) {
+                if (!info || !info.positionChanged || !info.element || !info.element.length) {
+                    return;
+                }
+                var $item = info.element;
+                var item = $item[0];
+                var revertMove = function() {
+                    if (info.sourceNextElement && info.sourceNextElement.length) {
+                        $item.insertBefore(info.sourceNextElement);
+                    } else if (info.sourceList && info.sourceList.length) {
+                        info.sourceList.append($item);
+                    }
+                };
+
+                if (!item.classList.contains('timeshift-activity-row')) {
+                    revertMove();
+                    return;
+                }
+
+                if (hasActiveFilter()) {
+                    revertMove();
+                    if (Notification && Notification.alert) {
+                        Notification.alert(
+                            'Notice',
+                            'Drag and drop reordering is disabled while filters are active. Please clear filters first.',
+                            'OK'
+                        );
+                    }
+                    return;
+                }
+
+                if (!item.previousElementSibling) {
+                    revertMove();
+                    return;
+                }
+
+                var prevRow = item.previousElementSibling;
+                var nextRow = item.nextElementSibling;
+
+                var targetcmid = 0;
+                var beforecmid = 0;
+                var targetsectionnum = -1;
+
+                if (nextRow && nextRow.classList.contains('timeshift-activity-row')) {
+                    beforecmid = parseInt(nextRow.dataset.cmid, 10) || 0;
+                } else if (prevRow && prevRow.classList.contains('timeshift-activity-row')) {
+                    targetcmid = parseInt(prevRow.dataset.cmid, 10) || 0;
+                } else if (prevRow && prevRow.classList.contains('timeshift-section-header')) {
+                    var parsedSecNum = parseInt(prevRow.dataset.sectionnum, 10);
+                    targetsectionnum = isNaN(parsedSecNum) ? -1 : parsedSecNum;
+                }
+
+                if (beforecmid === 0 && targetcmid === 0 && targetsectionnum < 0) {
+                    revertMove();
+                    return;
+                }
+
+                var cmid = parseInt(item.dataset.cmid, 10);
+                if (!cmid || isNaN(cmid)) {
+                    revertMove();
+                    return;
+                }
+
+                pendingReorders.push({
+                    cmid: cmid,
+                    beforecmid: beforecmid,
+                    targetcmid: targetcmid,
+                    targetsectionnum: targetsectionnum
+                });
+
+                hasUnsavedChanges = true;
+                var floatingBtn = document.getElementById('floating-save-container');
+                if (floatingBtn) {
+                    floatingBtn.style.display = 'block';
+                }
+
+                var dragCell = item.querySelector('.drag-handle-cell');
+                if (dragCell) {
+                    dragCell.classList.add('td-modified');
+                }
+
+                item.style.transition = 'background-color 0.5s';
+                item.style.backgroundColor = '#e8f5e9';
+                setTimeout(function() {
+                    item.style.backgroundColor = '';
+                }, 1000);
             });
         }
     };

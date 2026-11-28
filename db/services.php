@@ -33,5 +33,6 @@ $functions = [
         'type'        => 'write',
         'ajax'        => true,
         'loginrequired' => true,
+        'capabilities' => 'local/timeshift:manage, moodle/course:manageactivities',
     ],
 ];
