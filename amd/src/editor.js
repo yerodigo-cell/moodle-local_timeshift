@@ -576,6 +576,80 @@ define(['jquery', 'core/config', 'core/notification', 'core/str', 'core/ajax', '
             return Boolean((fName && fName.value !== '') || (fType && fType.value !== ''));
         }
 
+        /**
+         * Reverts a dropped row back to its original DOM position.
+         *
+         * @param {jQuery} $item Dropped jQuery row element
+         * @param {Object} info SortableList drop event info
+         */
+        function revertDroppedItem($item, info) {
+            if (info.sourceNextElement && info.sourceNextElement.length) {
+                $item.insertBefore(info.sourceNextElement);
+            } else if (info.sourceList && info.sourceList.length) {
+                info.sourceList.append($item);
+            }
+        }
+
+        /**
+         * Computes destination reorder coordinates from adjacent sibling rows.
+         *
+         * @param {HTMLElement} item Dropped table row element
+         * @returns {Object|null} Reorder target descriptor or null if invalid
+         */
+        function resolveDropDestination(item) {
+            var prevRow = item.previousElementSibling;
+            var nextRow = item.nextElementSibling;
+            if (!prevRow) {
+                return null;
+            }
+
+            var targetcmid = 0;
+            var beforecmid = 0;
+            var targetsectionnum = -1;
+
+            if (nextRow && nextRow.classList.contains('timeshift-activity-row')) {
+                beforecmid = parseInt(nextRow.dataset.cmid, 10) || 0;
+            } else if (prevRow.classList.contains('timeshift-activity-row')) {
+                targetcmid = parseInt(prevRow.dataset.cmid, 10) || 0;
+            } else if (prevRow.classList.contains('timeshift-section-header')) {
+                var parsedSecNum = parseInt(prevRow.dataset.sectionnum, 10);
+                targetsectionnum = isNaN(parsedSecNum) ? -1 : parsedSecNum;
+            }
+
+            if (beforecmid === 0 && targetcmid === 0 && targetsectionnum < 0) {
+                return null;
+            }
+
+            return {
+                beforecmid: beforecmid,
+                targetcmid: targetcmid,
+                targetsectionnum: targetsectionnum
+            };
+        }
+
+        /**
+         * Highlights a row after a valid drag-and-drop reorder and shows the save bar.
+         *
+         * @param {HTMLElement} item Reordered table row element
+         */
+        function markRowReordered(item) {
+            var floatingBtn = document.getElementById('floating-save-container');
+            if (floatingBtn) {
+                floatingBtn.style.display = 'block';
+            }
+
+            var dragCell = item.querySelector('.drag-handle-cell');
+            if (dragCell) {
+                dragCell.classList.add('td-modified');
+            }
+
+            item.style.transition = 'background-color 0.5s';
+            item.style.backgroundColor = '#e8f5e9';
+            setTimeout(function() {
+                item.style.backgroundColor = '';
+            }, 1000);
+        }
+
         // Drag and Drop Logic using Moodle's core/sortable_list.
         var tableBody = document.querySelector('#timeshift-table tbody');
         if (tableBody) {
@@ -616,21 +690,14 @@ define(['jquery', 'core/config', 'core/notification', 'core/str', 'core/ajax', '
                 }
                 var $item = info.element;
                 var item = $item[0];
-                var revertMove = function() {
-                    if (info.sourceNextElement && info.sourceNextElement.length) {
-                        $item.insertBefore(info.sourceNextElement);
-                    } else if (info.sourceList && info.sourceList.length) {
-                        info.sourceList.append($item);
-                    }
-                };
 
                 if (!item.classList.contains('timeshift-activity-row')) {
-                    revertMove();
+                    revertDroppedItem($item, info);
                     return;
                 }
 
                 if (hasActiveFilter()) {
-                    revertMove();
+                    revertDroppedItem($item, info);
                     if (Notification && Notification.alert) {
                         Notification.alert(
                             'Notice',
@@ -641,61 +708,22 @@ define(['jquery', 'core/config', 'core/notification', 'core/str', 'core/ajax', '
                     return;
                 }
 
-                if (!item.previousElementSibling) {
-                    revertMove();
-                    return;
-                }
-
-                var prevRow = item.previousElementSibling;
-                var nextRow = item.nextElementSibling;
-
-                var targetcmid = 0;
-                var beforecmid = 0;
-                var targetsectionnum = -1;
-
-                if (nextRow && nextRow.classList.contains('timeshift-activity-row')) {
-                    beforecmid = parseInt(nextRow.dataset.cmid, 10) || 0;
-                } else if (prevRow && prevRow.classList.contains('timeshift-activity-row')) {
-                    targetcmid = parseInt(prevRow.dataset.cmid, 10) || 0;
-                } else if (prevRow && prevRow.classList.contains('timeshift-section-header')) {
-                    var parsedSecNum = parseInt(prevRow.dataset.sectionnum, 10);
-                    targetsectionnum = isNaN(parsedSecNum) ? -1 : parsedSecNum;
-                }
-
-                if (beforecmid === 0 && targetcmid === 0 && targetsectionnum < 0) {
-                    revertMove();
-                    return;
-                }
-
                 var cmid = parseInt(item.dataset.cmid, 10);
-                if (!cmid || isNaN(cmid)) {
-                    revertMove();
+                var destination = cmid ? resolveDropDestination(item) : null;
+                if (!destination) {
+                    revertDroppedItem($item, info);
                     return;
                 }
 
                 pendingReorders.push({
                     cmid: cmid,
-                    beforecmid: beforecmid,
-                    targetcmid: targetcmid,
-                    targetsectionnum: targetsectionnum
+                    beforecmid: destination.beforecmid,
+                    targetcmid: destination.targetcmid,
+                    targetsectionnum: destination.targetsectionnum
                 });
 
                 hasUnsavedChanges = true;
-                var floatingBtn = document.getElementById('floating-save-container');
-                if (floatingBtn) {
-                    floatingBtn.style.display = 'block';
-                }
-
-                var dragCell = item.querySelector('.drag-handle-cell');
-                if (dragCell) {
-                    dragCell.classList.add('td-modified');
-                }
-
-                item.style.transition = 'background-color 0.5s';
-                item.style.backgroundColor = '#e8f5e9';
-                setTimeout(function() {
-                    item.style.backgroundColor = '';
-                }, 1000);
+                markRowReordered(item);
             });
         }
     };

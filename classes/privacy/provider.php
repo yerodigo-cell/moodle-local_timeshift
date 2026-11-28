@@ -24,7 +24,6 @@
 
 namespace local_timeshift\privacy;
 
-
 use core_privacy\local\metadata\null_provider;
 
 /**
